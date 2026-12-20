@@ -10,6 +10,20 @@ interface Page {
     content: string;
 }
 
+interface ApiPage {
+    title: string;
+    revisions?: { slots: { main: { content?: string } } }[];
+}
+
+interface ApiResponse {
+    continue?: Record<string, string>;
+    error?: { code: string; info: string };
+    query?: {
+        allpages?: ApiPage[];
+        pages?: ApiPage[];
+    };
+}
+
 interface FandomScrapeRequest {
     fandom: string;
     filter: string;
@@ -57,6 +71,9 @@ function trimTrailingSlash(url: string): string {
     return url && url.endsWith('/') ? url.slice(0, -1) : url;
 }
 
+const API_USER_AGENT = 'SillyTavern-Fandom-Scraper (https://github.com/SillyTavern/SillyTavern-Fandom-Scraper)';
+/** Highest number of titles that the API accepts in one request. */
+const API_TITLES_LIMIT = 50;
 const USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36';
 
 async function scrapeMediaWiki(url: string, filter?: RegExp): Promise<Page[]> {
@@ -131,74 +148,76 @@ async function scrapeMediaWiki(url: string, filter?: RegExp): Promise<Page[]> {
     return accumulatedPages;
 }
 
-async function scrapeFandom(fandom: string, filter?: RegExp): Promise<Page[]> {
-    const baseUrl = `https://${fandom}.fandom.com/`;
-    let nextPageUrl = '/wiki/Special:AllPages';
-    const accumulatedPages: Page[] = [];
+/**
+ * Sends a query to the MediaWiki API of a wiki.
+ * @param {string} apiUrl URL of the api.php file
+ * @param {Record<string, string>} params Query parameters
+ * @returns {Promise<ApiResponse>} Response of the API
+ */
+async function queryApi(apiUrl: string, params: Record<string, string>): Promise<ApiResponse> {
+    const response = await fetch(apiUrl, {
+        method: 'POST',
+        body: new URLSearchParams({ action: 'query', format: 'json', formatversion: '2', ...params }),
+        headers: { 'User-Agent': API_USER_AGENT },
+    });
 
-    while (nextPageUrl !== '') {
-        const currentUrl = new URL(nextPageUrl, baseUrl);
-        const fetchResponse = await fetch(currentUrl, { redirect: 'manual', headers: { 'User-Agent': USER_AGENT } });
-        const fetchContent = await fetchResponse.text();
-        const dom = new JSDOM(fetchContent);
-        const content = dom.window.document.querySelector('.mw-allpages-body');
-        const nextPage = dom.window.document.querySelector('.mw-allpages-nav');
-        const listOfPages = [];
+    if (!response.ok) {
+        throw new Error(`${apiUrl} responded with ${response.status} ${response.statusText}`);
+    }
 
-        if (content) {
-            const listOfEntries = content.querySelectorAll('li');
-            for (const entry of listOfEntries) {
-                if (entry?.textContent) {
-                    const pageLink = entry.textContent.replace('(redirect', '') + '\n';
-                    // RegExp are stateful, so we need to clone it
-                    if (filter && !new RegExp(filter).test(pageLink)) {
-                        continue;
-                    }
-                    listOfPages.push(pageLink);
-                }
+    const data = await response.json() as ApiResponse;
+
+    if (data.error) {
+        throw new Error(`${apiUrl} responded with an error: ${data.error.info}`);
+    }
+
+    return data;
+}
+
+async function getPageTitles(apiUrl: string, filter?: RegExp): Promise<string[]> {
+    const titles: string[] = [];
+    let next: Record<string, string> | undefined = {};
+
+    while (next) {
+        const data: ApiResponse = await queryApi(apiUrl, { list: 'allpages', apnamespace: '0', apfilterredir: 'nonredirects', aplimit: '500', ...next });
+
+        for (const { title } of data.query?.allpages ?? []) {
+            // RegExp are stateful, so we need to clone it
+            if (!filter || new RegExp(filter).test(title)) {
+                titles.push(title);
             }
         }
 
-        // Clean up navigation DOM immediately
-        dom.window.close();
+        next = data.continue;
+    }
 
-        const payload = new URLSearchParams();
-        payload.append('catname', '');
-        payload.append('pages', listOfPages.join('\n'));
-        payload.append('curonly', '1');
-        payload.append('wpDownload', '1');
-        payload.append('wpEditToken', '+\\');
-        payload.append('title', 'Special:Export');
+    return titles;
+}
 
-        console.log(chalk.green(MODULE_NAME), `Exporting from ${currentUrl}`);
-        const response = await fetch(`https://${fandom}.fandom.com/wiki/Special:Export`, {
-            method: 'POST',
-            body: payload,
-            headers: { 'User-Agent': USER_AGENT },
-        });
+// The Fandom website blocks automated requests to its pages, but its API is open to them
+async function scrapeFandom(fandom: string, filter?: RegExp): Promise<Page[]> {
+    const apiUrl = `https://${fandom}.fandom.com/api.php`;
+    const titles = await getPageTitles(apiUrl, filter);
+    const accumulatedPages: Page[] = [];
 
-        const data = await response.text();
+    console.log(chalk.green(MODULE_NAME), `Exporting ${titles.length} pages from ${apiUrl}`);
 
-        // Process XML immediately to free up memory
-        const chunkPages = getPagesFromXml(data);
-        accumulatedPages.push(...chunkPages);
+    for (let i = 0; i < titles.length; i += API_TITLES_LIMIT) {
+        const batch = titles.slice(i, i + API_TITLES_LIMIT).join('|');
+        let next: Record<string, string> | undefined = {};
 
-        if (nextPage) {
-            const nav = nextPage.querySelectorAll('a');
-            if (nav.length > 0) {
-                if (nav[nav.length - 1]?.textContent?.includes('Next page')) {
-                    nextPageUrl = nav[nav.length - 1].href;
-                } else {
-                    nextPageUrl = '';
-                    break;
+        // Long pages can split one batch into several responses
+        while (next) {
+            const data: ApiResponse = await queryApi(apiUrl, { prop: 'revisions', rvprop: 'content', rvslots: 'main', titles: batch, ...next });
+
+            for (const page of data.query?.pages ?? []) {
+                const content = wikiToText(page.revisions?.[0]?.slots.main.content ?? '');
+                if (content) {
+                    accumulatedPages.push({ title: page.title, content });
                 }
-            } else {
-                nextPageUrl = '';
-                break;
             }
-        } else {
-            nextPageUrl = '';
-            break;
+
+            next = data.continue;
         }
     }
 
